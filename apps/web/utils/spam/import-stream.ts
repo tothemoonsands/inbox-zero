@@ -3,7 +3,11 @@ import { createReadStream } from "node:fs";
 // Node's readline also splits U+2028/U+2029, which are valid inside JSON strings.
 export async function* readCorpusLines(path: string) {
   let pending = "";
-  for await (const block of createReadStream(path, { encoding: "utf8" })) {
+  const input =
+    path === "-"
+      ? process.stdin.setEncoding("utf8")
+      : createReadStream(path, { encoding: "utf8" });
+  for await (const block of input) {
     pending += block;
     let start = 0;
     for (

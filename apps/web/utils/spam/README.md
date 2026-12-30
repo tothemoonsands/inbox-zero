@@ -4,6 +4,31 @@ This server-side Bayesian gate runs before incoming-message AI processing, inclu
 
 Spam feature extraction receives the original parsed message. The separate LLM content sanitizer removes hidden HTML and invisible Unicode payloads only from the model-facing copy, preserving the original evidence for spam scoring, training, and email display. Its CSS handling is conservative: responsive or theme-dependent visibility and image backgrounds are not assumed invisible. Sanitization and a non-spam verdict do not make email instructions trusted; action authorization and output review remain separate controls.
 
+## Sender identity
+
+New corrections train a combined feature for the normalized display name, From domain and distinct external Reply-To domains when available. This lets corrections carry across rotating mailbox names without applying the same evidence to a different reply destination. Historical messages are not retrained.
+
+The filter looks for three good messages with the same company name and matching registrable domain in the imported history, or three explicit good corrections with a matching name and domain. It compares domains using public and private suffixes. A new From or external Reply-To domain for an established name records `sender-domain-mismatch`. A previously used sending domain for the same name or a rescued sender combination can avoid this warning. A matching name never authenticates email.
+
+The filter gives each distinct token one vote. On a mismatch, it also scores evidence excluding From and Reply-To, scaling both classes to the smaller sample size and adding half a count per class to temper rare tokens. If that evidence favors spam, the mismatch doubles its odds. The stronger of the two scores is compared to the configured threshold. A mismatch alone cannot move mail to Junk at the default threshold. Existing decisions and explicit corrections still apply.
+
+Other checks use the same user-owned history.
+
+- A named sender from a domain without good history needs a score of at least 0.99 from evidence outside From and Reply-To to qualify for the unfamiliar-domain adjustment.
+- The filter compares a visible HTTP(S) URL with its actual destination without opening the link. It ignores same-domain links, familiar destinations and redirect pairs learned from good corrections. Lookalike checks cover single edits, adjacent transpositions and a limited set of common Unicode and digit substitutions against established domains.
+- Provider adapters consider only the first Authentication-Results report associated with the receiving service in the delivery trace. A DMARC failure or joint SPF and DKIM failures can reinforce a separate domain warning. These header checks are heuristic and never authenticate a message.
+- New explicit corrections with enough plain text store hashed four-word phrases in the reversible training ledger. URLs are excluded. The latest 2,000 corrections supply the comparison set. Two Junk matches with at least 70% Jaccard similarity raise the score to at least 0.99 unless a good template or rescued identity matches. Historical bodies are only parsed during offline evaluation.
+
+Failed corrections remain pending with a retry delay that doubles from one minute to one hour. A change of destination restarts the settling period and clears the delay. Observer HTTP errors include the status code in the logged error name.
+
+## Offline accuracy checks
+
+Run `pnpm --filter inbox-zero-ai exec tsx scripts/spam/benchmark-corpus.ts --source /absolute/path/to/private-bundle` from the repository root. Use `--source -` for JSON Lines on stdin. Each row needs a `label` of `good` or `spam` and a `rawMessage` containing base64-encoded MIME or null. Use one owner's data at a time. Supply `--threshold` to compare another cutoff. The default is 0.9. The benchmark reads no live model and prints aggregate counts only.
+
+The benchmark deduplicates normalized bodies, excludes conflicting labels and assigns each remaining example to one of five stable folds by content hash. Each fold is scored once with token counts and sender history rebuilt from the other four. It compares the original repeated-token scorer (`baseline`) with the current rules (`current`). The `signals` counts include warnings that did not trigger a Junk move. The simulator rebuilds template history from training folds, so a newly upgraded installation needs time to accumulate those corrections.
+
+Compare missed spam and false positives together. The benchmark uses portable header and body features, neutral bias and only retained messages. Attachment analysis, provider-specific parsing, partial historic records, changes over time and newly observed campaigns can affect real results. Use a fresh, independently labeled sample for confirmation after tuning. The older `evaluate-corpus.ts` script checks token compatibility against the imported database and cannot estimate unseen-mail accuracy.
+
 ## Importing an existing corpus
 
 Keep the source application and a private, consistent snapshot until migration and fresh-mail testing succeed. Never commit a corpus, exported bundle, source message, or personal account identifier.

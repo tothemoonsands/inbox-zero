@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { release } from "node:os";
 import { z } from "zod";
+import { TOKENIZER_VERSION } from "./tokenizer";
 import { runIsolatedExtractor } from "./isolated-process";
 
 const envelope = {
@@ -31,7 +32,9 @@ const pdfSchema = z.object({
     .optional(),
 });
 export function extractorVersion() {
-  return process.platform === "darwin" ? `apple-1:${release()}` : "portable-2";
+  return process.platform === "darwin"
+    ? `apple-2:${release()}`
+    : TOKENIZER_VERSION;
 }
 
 export async function extractPdf(data: Buffer) {

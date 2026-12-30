@@ -7,6 +7,7 @@ import { getObservedMessage } from "@/utils/mail-corrections/message";
 import { createEmailProvider } from "@/utils/email/provider";
 import prisma from "@/utils/prisma";
 import { applySpamTraining, enabledSpamModel } from "./store";
+import { templatePhrases } from "./campaign";
 import { spamMessageKey } from "./identity";
 import { extractSpamFeatures } from "./media";
 
@@ -19,6 +20,10 @@ export async function trainSpamMessage(
 ) {
   if (!(await enabledSpamModel(emailAccountId))) return false;
   const features = await extractSpamFeatures(message, provider);
+  // Keep the signature in the reversible training ledger, never in scoring evidence.
+  const phrases = templatePhrases(message.textPlain ?? "");
+  if (phrases.size >= 20)
+    features.tokens.set(`^campaign:${[...phrases].join(".")}`, 1);
   return applySpamTraining({
     emailAccountId,
     message,

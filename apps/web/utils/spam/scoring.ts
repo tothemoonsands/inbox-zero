@@ -56,6 +56,55 @@ export function scoreTokens(
   return { score, selected };
 }
 
+export function scoreMessageTokens(
+  words: (TokenCounts & { token: string; occurrences: number })[],
+  model: ModelCounts,
+  mismatch: boolean,
+) {
+  // Repeated template words are correlated. Give each learned clue one vote.
+  const normal = scoreTokens(
+    words.map((word) => ({
+      token: word.token,
+      occurrences: 1,
+      probability: tokenProbability(word, model),
+    })),
+  );
+  if (!mismatch) return normal;
+
+  const corroboration = scoreContentEvidence(words, model);
+  // Double the odds only when independent evidence already points to spam.
+  if (corroboration.score <= 0.5) return normal;
+  const score = (2 * corroboration.score) / (1 + corroboration.score);
+  return score > normal.score
+    ? { score, selected: corroboration.selected }
+    : normal;
+}
+
+export function scoreContentEvidence(
+  words: (TokenCounts & { token: string })[],
+  model: ModelCounts,
+) {
+  // A copied display name must not authenticate itself. Compare independent
+  // clues at equal class sizes with a half-count prior to temper rare words.
+  const support = Math.min(model.good, model.spam);
+  if (!support) return scoreTokens([]);
+  return scoreTokens(
+    words
+      .filter(
+        ({ token }) => !token.startsWith("F:") && !token.startsWith("RT:"),
+      )
+      .map(({ token, good, spam }) => {
+        const bad = (spam * support) / model.spam;
+        const clean = (good * support) / model.good;
+        return {
+          token,
+          occurrences: 1,
+          probability: (bad + 0.5) / (bad + clean + 1),
+        };
+      }),
+  );
+}
+
 function logTail(x: number, count: number): number {
   if (!Number.isFinite(x)) return Number.NEGATIVE_INFINITY;
   if (x === 0) return 0;

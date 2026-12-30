@@ -91,7 +91,10 @@ async function dispatch(body: unknown) {
       signal: AbortSignal.timeout(120_000),
     },
   );
-  if (!response.ok)
-    throw new Error(`Spam observer returned ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(`Spam observer returned ${response.status}`);
+    error.name = `SpamObserverHTTP${response.status}`;
+    throw error;
+  }
   return response.json();
 }

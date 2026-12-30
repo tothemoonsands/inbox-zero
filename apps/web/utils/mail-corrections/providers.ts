@@ -151,6 +151,7 @@ export async function readGoogleCorrections({
   const ids = new Set([
     ...Object.keys(state.queued).slice(0, 40),
     ...Object.values(observations.pending)
+      .filter((change) => (change.retryAt ?? 0) <= now)
       .slice(0, 40)
       .map((p) => p.after.messageId),
   ]);

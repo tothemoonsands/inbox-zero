@@ -6,9 +6,11 @@ import {
   resolveSpamTokens,
   withSpamMessageLock,
 } from "./store";
+import { filterHistory } from "./history";
+import { templatePhrases } from "./campaign";
 import { spamMessageKey } from "./identity";
 import { extractSpamFeatures } from "./media";
-import { scoreTokens, tokenProbability } from "./scoring";
+import { assessMail } from "./risk";
 import { TOKENIZER_VERSION } from "./tokenizer";
 
 export async function filterSpam({
@@ -57,20 +59,29 @@ export async function filterSpam({
       };
     }
     const features = await extractSpamFeatures(message, provider);
-    const words = await resolveSpamTokens(model.id, features.tokens);
-    const scored = scoreTokens(
-      words.map((word) => ({
-        token: word.token,
-        occurrences: word.occurrences,
-        probability: tokenProbability(word, {
-          good: model.goodMessages,
-          spam: model.spamMessages,
-          bias: model.bias,
-        }),
-      })),
-    );
-    const spam =
-      correction?.label === "spam" || scored.score >= model.threshold;
+    const { sender, tokens } = features;
+    // Look up previous aligned corrections without training a mismatched sender as aligned.
+    if (sender && !sender.aligned) tokens.set(sender.alignedNameToken, 0);
+    const words = await resolveSpamTokens(model.id, tokens);
+    const history = await filterHistory(model.id, model.revision);
+    const { score, selected, warnings } = assessMail({
+      sender,
+      words,
+      history,
+      links: features.links,
+      authenticationFailed: message.providerAuthenticationFailed,
+      phrases:
+        history.spam.length >= 2
+          ? templatePhrases(message.textPlain ?? "")
+          : undefined,
+      model: {
+        good: model.goodMessages,
+        spam: model.spamMessages,
+        bias: model.bias,
+      },
+    });
+    for (const warning of warnings) features.warnings.add(warning);
+    const spam = correction?.label === "spam" || score >= model.threshold;
     if (!isTest) {
       const decision = await prisma.spamDecision.upsert({
         where,
@@ -80,17 +91,17 @@ export async function filterSpam({
           modelId: model.id,
           modelRevision: model.revision,
           tokenizerVersion: features.version ?? TOKENIZER_VERSION,
-          score: scored.score,
+          score,
           verdict: spam ? "spam" : "good",
-          evidence: scored.selected,
+          evidence: selected,
           warnings: [...features.warnings],
         },
         update: {
           tokenizerVersion: features.version ?? TOKENIZER_VERSION,
-          score: scored.score,
+          score,
           verdict: spam ? "spam" : "good",
           modelRevision: model.revision,
-          evidence: scored.selected,
+          evidence: selected,
           warnings: [...features.warnings],
         },
       });
@@ -104,7 +115,7 @@ export async function filterSpam({
         );
       }
     }
-    return { spam, score: scored.score, corrected: Boolean(correction) };
+    return { spam, score, corrected: Boolean(correction) };
   });
 }
 

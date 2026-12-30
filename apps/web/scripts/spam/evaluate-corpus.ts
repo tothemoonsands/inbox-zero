@@ -1,12 +1,11 @@
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
-import { simpleParser } from "mailparser";
+import { parseExample } from "./parse-example";
 import prisma from "@/utils/prisma";
 import { readCorpusLines } from "@/utils/spam/import-stream";
 import { tokenizeMessage } from "@/utils/spam/tokenizer";
 import { resolveSpamTokens } from "@/utils/spam/store";
 import { scoreTokens, tokenProbability } from "@/utils/spam/scoring";
-import type { ParsedMessage } from "@/utils/types";
 
 async function main() {
   const { values } = parseArgs({
@@ -46,32 +45,10 @@ async function main() {
       rawMessage: string | null;
     };
     if (!row.rawMessage || report[row.label].messages >= limit) continue;
-    const parsed = await simpleParser(Buffer.from(row.rawMessage, "base64"));
-    const headers: Record<string, string> = {};
-    for (const header of parsed.headerLines ?? []) {
-      const value = header.line.replace(/^[^:]+:\s*/u, "");
-      headers[header.key] = headers[header.key]
-        ? `${headers[header.key]}\n${value}`
-        : value;
-    }
-    const message: ParsedMessage = {
-      id: String(row.sourceId),
-      threadId: String(row.sourceId),
-      historyId: "",
-      date: parsed.date?.toISOString() ?? "",
-      subject: parsed.subject ?? "",
-      snippet: "",
-      inline: [],
-      headers: {
-        ...headers,
-        from: headers.from ?? "",
-        to: headers.to ?? "",
-        subject: headers.subject ?? "",
-        date: headers.date ?? "",
-      },
-      textHtml: typeof parsed.html === "string" ? parsed.html : undefined,
-      textPlain: parsed.text ?? undefined,
-    };
+    const message = await parseExample({
+      sourceId: row.sourceId,
+      rawMessage: row.rawMessage,
+    });
     const features = tokenizeMessage(message);
     const resolved = await resolveSpamTokens(model.id, features.tokens);
     const result = scoreTokens(

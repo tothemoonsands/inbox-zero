@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getMockMessage } from "@/__tests__/helpers";
 import prisma from "@/utils/__mocks__/prisma";
 import type { EmailProvider } from "@/utils/email/types";
+import { tokenizeMessage } from "./tokenizer";
+import { filterHistory } from "./history";
 import { filterSpam } from "./gate";
 import { enabledSpamModel, resolveSpamTokens } from "./store";
 
 vi.mock("@/utils/prisma");
+vi.mock("./history", () => ({ filterHistory: vi.fn() }));
 vi.mock("./store", () => ({
   enabledSpamModel: vi.fn(),
   resolveSpamTokens: vi.fn(),
@@ -15,10 +18,10 @@ vi.mock("./store", () => ({
   ),
 }));
 vi.mock("./media", () => ({
-  extractSpamFeatures: vi.fn(async () => ({
-    tokens: new Map([["offer", 1]]),
-    warnings: new Set<string>(),
-  })),
+  extractSpamFeatures: vi.fn(
+    async (message: Parameters<typeof tokenizeMessage>[0]) =>
+      tokenizeMessage(message),
+  ),
 }));
 
 const message = {
@@ -44,11 +47,17 @@ const args = {
 beforeEach(() => {
   vi.resetAllMocks();
   provider.isSentMessage.mockReturnValue(false);
+  vi.mocked(filterHistory).mockResolvedValue({
+    domains: new Map(),
+    names: new Map(),
+    good: [],
+    spam: [],
+  });
   vi.mocked(enabledSpamModel).mockResolvedValue({
     id: "model",
     goodMessages: 10,
     spamMessages: 10,
-    bias: 1,
+    bias: 0,
     threshold: 0.9,
     revision: 1,
   } as never);
@@ -156,6 +165,148 @@ describe("spam read state", () => {
     });
 
     expect(provider.markMessagesReadState).not.toHaveBeenCalled();
+    expect(provider.markMessageSpam).not.toHaveBeenCalled();
+  });
+});
+
+describe("sender impersonation", () => {
+  beforeEach(() => {
+    vi.mocked(filterHistory).mockResolvedValue({
+      domains: new Map([
+        ["northstar.co.uk", 5],
+        ["delivery.test", 1],
+      ]),
+      spam: [],
+      good: [],
+      names: new Map([
+        [
+          "northstar",
+          [
+            { domain: "mail.northstar.co.uk", messages: 5 },
+            { domain: "delivery.test", messages: 1 },
+          ],
+        ],
+      ]),
+    });
+    vi.mocked(resolveSpamTokens).mockResolvedValue([
+      { token: "F:Northstar", occurrences: 1, good: 10, spam: 0 },
+      { token: "payment", occurrences: 1, good: 0, spam: 4 },
+    ] as never);
+  });
+
+  it.each([
+    ['"NORTHSTAR" <billing@northstar.co.uk.other.test>', "help@other.test"],
+    ["North\u200bstar <billing@other.test>", undefined],
+    ["Northstar <billing@northstar.co.uk>", "Support <help@other.test>"],
+    ["Northstar <billing@northstar.net>", undefined],
+  ])("catches an unfamiliar domain despite familiar words in %s", async (from, replyTo) => {
+    const headers = { ...message.headers, from, "reply-to": replyTo };
+    const result = await filterSpam({
+      ...args,
+      message: { ...message, headers },
+    });
+    expect(result?.spam).toBe(true);
+    expect(provider.markMessageSpam).toHaveBeenCalledWith(message.id);
+  });
+
+  it.each([
+    ["Northstar <billing@info.northstar.co.uk>", "help@northstar.co.uk"],
+    ["Northstar <help@delivery.test>", undefined],
+    ["Team using Northstar <admin@company.test>", "support@vendor.test"],
+    ["northstar@company.test", undefined],
+  ])("leaves %s to normal scoring", async (from, replyTo) => {
+    const headers = { ...message.headers, from, "reply-to": replyTo };
+    const result = await filterSpam({
+      ...args,
+      message: { ...message, headers },
+    });
+    expect(result?.spam).toBe(false);
+    expect(provider.markMessageSpam).not.toHaveBeenCalled();
+  });
+
+  it("does not send a legitimate new delivery service to Junk on identity alone", async () => {
+    vi.mocked(resolveSpamTokens).mockResolvedValue([]);
+    const headers = { ...message.headers, from: "Northstar <mail@new.test>" };
+    expect(
+      (await filterSpam({ ...args, message: { ...message, headers } }))?.spam,
+    ).toBe(false);
+  });
+
+  it("does not assume a new name or one past message establishes a company", async () => {
+    vi.mocked(filterHistory).mockResolvedValue({
+      domains: new Map(),
+      names: new Map([["example", [{ domain: "example.org", messages: 1 }]]]),
+      spam: [],
+      good: [],
+    });
+    for (const name of ["1Password", "Example"]) {
+      const headers = { ...message.headers, from: `${name} <info@other.test>` };
+      expect(
+        (await filterSpam({ ...args, message: { ...message, headers } }))?.spam,
+      ).toBe(false);
+    }
+  });
+
+  it("learns legitimate domains and exceptions from corrections without imported history", async () => {
+    vi.mocked(filterHistory).mockResolvedValue({
+      domains: new Map(),
+      names: new Map(),
+      spam: [],
+      good: [],
+    });
+    const counts = new Map<string, number>();
+    vi.mocked(resolveSpamTokens).mockImplementation(async (_, tokens) => [
+      {
+        token: "payment",
+        occurrences: 1,
+        good: 0,
+        spam: 4,
+        hash: "payment",
+        lookupHash: "payment",
+      },
+      ...[...tokens]
+        .filter(
+          ([token]) =>
+            token.startsWith("^sender:") ||
+            token.startsWith("^aligned-name:") ||
+            token.startsWith("F:"),
+        )
+        .map(([token, occurrences]) => ({
+          token,
+          occurrences,
+          hash: token,
+          lookupHash: token,
+          good: counts.get(token) ?? 0,
+          spam: 0,
+        })),
+    ]);
+    function sample(domain: string) {
+      return {
+        ...message,
+        headers: { ...message.headers, from: `Acme Tools <mail@${domain}>` },
+      };
+    }
+    for (const token of tokenizeMessage(sample("acmetools.org")).tokens.keys())
+      counts.set(token, 3);
+    const vendor = sample("delivery.test");
+    expect(
+      (await filterSpam({ ...args, message: vendor, isTest: true }))?.spam,
+    ).toBe(true);
+    for (const token of tokenizeMessage(vendor).tokens.keys())
+      counts.set(token, 1);
+    expect(
+      (await filterSpam({ ...args, message: vendor, isTest: true }))?.spam,
+    ).toBe(false);
+  });
+
+  it("honors a manual rescue even for a mismatched identity", async () => {
+    prisma.spamTraining.findUnique.mockResolvedValue({
+      label: "good",
+    } as never);
+    const headers = { ...message.headers, from: "Northstar <mail@other.test>" };
+    await expect(
+      filterSpam({ ...args, message: { ...message, headers } }),
+    ).resolves.toMatchObject({ spam: false, corrected: true });
     expect(provider.markMessageSpam).not.toHaveBeenCalled();
   });
 });

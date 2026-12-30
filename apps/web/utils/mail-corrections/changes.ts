@@ -22,7 +22,13 @@ export const pendingCorrectionSchema = z.object({
 export type PendingCorrection = z.infer<typeof pendingCorrectionSchema>;
 export const observationStateSchema = z.object({
   observed: z.record(z.string(), observationSchema),
-  pending: z.record(z.string(), pendingCorrectionSchema),
+  pending: z.record(
+    z.string(),
+    pendingCorrectionSchema.extend({
+      retryAt: z.number().optional(),
+      failures: z.number().int().positive().optional(),
+    }),
+  ),
 });
 export type ObservationState = z.infer<typeof observationStateSchema>;
 
@@ -41,8 +47,16 @@ export function observeChanges(
       delete state.pending[after.key];
     } else if (pending) {
       if (!sameTargets(pending.after, after)) {
-        state.pending[after.key] = { ...pending, after, since: now };
-      } else if (now - pending.since >= settleMs && !isAmbiguous(after)) {
+        state.pending[after.key] = {
+          before: pending.before,
+          after,
+          since: now,
+        };
+      } else if (
+        now - pending.since >= settleMs &&
+        now >= (pending.retryAt ?? 0) &&
+        !isAmbiguous(after)
+      ) {
         ready.push({ ...pending, after });
       }
     } else if (previous && !sameTargets(previous, after)) {
@@ -51,6 +65,16 @@ export function observeChanges(
     state.observed[after.key] = after;
   }
   return ready;
+}
+
+export function deferCorrection(
+  pending: ObservationState["pending"][string],
+  now: number,
+) {
+  pending.failures = (pending.failures ?? 0) + 1;
+  const delayMs = Math.min(60_000 * 2 ** (pending.failures - 1), 3_600_000);
+  pending.retryAt = now + delayMs;
+  return delayMs;
 }
 
 export function completeSnapshot(

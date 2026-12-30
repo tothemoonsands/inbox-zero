@@ -1,10 +1,12 @@
 import { decode } from "he";
 import config from "./token-config.json";
 import { compilePattern } from "./pattern";
+import { linkMismatch, redirectToken } from "./signals";
+import { senderFeatures } from "./sender";
 import { parseHtml } from "./html-parser";
 import type { ParsedMessage } from "@/utils/types";
 
-export const TOKENIZER_VERSION = "portable-1";
+export const TOKENIZER_VERSION = "portable-3";
 const wordPattern = compilePattern(config.WordRegex, true);
 const urlWords = compilePattern(config.WordRegexDict["^URL"], true);
 const stopwords = new Set(config.StopWordSet);
@@ -38,6 +40,8 @@ const longExempt = new Set([
 
 export class SpamTokenizer {
   readonly tokens = new Map<string, number>();
+  readonly links: { display: string; target: string }[] = [];
+  sender?: ReturnType<typeof senderFeatures>;
   readonly warnings = new Set<string>();
   readonly version: string;
   private readonly segment?: (text: string) => string[] | undefined;
@@ -218,6 +222,8 @@ export class SpamTokenizer {
     let afterHtml = false;
     let title = false;
     let anchor = false;
+    let href = "";
+    let caption = "";
     let anchorText = false;
     let style = false;
     let invisible = false;
@@ -242,6 +248,7 @@ export class SpamTokenizer {
         return;
       }
       if (anchor) {
+        if (caption.length < 2048) caption += value.slice(0, 2048);
         this.words(value, "^a");
         body += " ";
         anchorText = true;
@@ -311,6 +318,10 @@ export class SpamTokenizer {
         }
         if (name === "html") afterHtml = true;
         if (name === "a") {
+          if (anchor && this.links.length < 32) {
+            const pair = linkMismatch(caption, href);
+            if (pair) this.links.push(pair);
+          }
           if (!anchorText) this.add("^empty", "^a", false);
           anchor = false;
         }
@@ -344,6 +355,8 @@ export class SpamTokenizer {
       }
       if (name === "a") {
         anchor = true;
+        caption = "";
+        href = decode((attrs.href ?? "").slice(0, 4096));
         anchorText = false;
       }
       if (name === "title") title = true;
@@ -422,6 +435,13 @@ export function tokenizeMessage(
   message: ParsedMessage,
   tokenizer = new SpamTokenizer(),
 ) {
+  const sender = senderFeatures(message.headers);
+  if (sender) {
+    tokenizer.add(sender.token, "", false);
+    tokenizer.add(sender.domainToken, "", false);
+    tokenizer.sender = sender;
+    if (sender.aligned) tokenizer.add(sender.alignedNameToken, "", false);
+  }
   for (const [rawName, raw] of Object.entries(message.headers)) {
     if (!raw) continue;
     const name = rawName.toLowerCase();
@@ -466,5 +486,7 @@ export function tokenizeMessage(
     if (body.length <= 49) tokenizer.add("^small", "", false);
     tokenizer.words(body);
   }
+  for (const { display, target } of tokenizer.links)
+    tokenizer.add(redirectToken(display, target), "", false);
   return tokenizer;
 }

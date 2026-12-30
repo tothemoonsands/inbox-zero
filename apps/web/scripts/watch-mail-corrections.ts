@@ -21,6 +21,7 @@ import {
   observationStateSchema,
   observationSchema,
   completeSnapshot,
+  deferCorrection,
   observeChanges,
   type Observation,
 } from "@/utils/mail-corrections/changes";
@@ -328,7 +329,12 @@ async function main() {
               );
             } catch (error) {
               processingErrors++;
+              const pending = state.observations.pending[change.after.key];
+              if (!pending) throw error;
+              const delayMs = deferCorrection(pending, Date.now());
               logger.warn("Correction learning deferred", {
+                failures: pending.failures,
+                delayMs,
                 emailAccountId: account.id,
                 errorCode:
                   error instanceof Error ? error.name : "CorrectionError",

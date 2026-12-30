@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   classifyCorrection,
   completeSnapshot,
+  deferCorrection,
+  observationStateSchema,
   observeChanges,
   type Observation,
   type ObservationState,
@@ -139,4 +141,25 @@ describe("mail corrections", () => {
       }),
     ).toBeNull();
   });
+});
+
+it("backs off failed corrections and immediately resets the delay for a new move", () => {
+  const pending = change(["@junk"]);
+  const state = observationStateSchema.parse({
+    observed: { [message.key]: pending.after },
+    pending: { [message.key]: pending },
+  });
+  expect(deferCorrection(state.pending[message.key], 3000)).toBe(60_000);
+  const restored = observationStateSchema.parse(
+    JSON.parse(JSON.stringify(state)),
+  );
+  expect(observeChanges(restored, [pending.after], 62_000, 100)).toEqual([]);
+  expect(observeChanges(restored, [pending.after], 63_000, 100)).toHaveLength(
+    1,
+  );
+  expect(deferCorrection(restored.pending[message.key], 63_000)).toBe(120_000);
+  const moved = { ...message, targets: ["Finance"] };
+  observeChanges(restored, [moved], 64_000, 100);
+  expect(observeChanges(restored, [moved], 64_100, 100)).toHaveLength(1);
+  expect(deferCorrection(restored.pending[message.key], 64_100)).toBe(60_000);
 });

@@ -102,6 +102,7 @@ describe("standalone spam observer client", () => {
       pending,
     });
     expect(errors).toHaveLength(1);
+    expect(errors[0].name).toBe("SpamObserverHTTP503");
     expect(errors[0].message).toBe("Spam observer returned 503");
     const restoredPending = JSON.parse(JSON.stringify(pending));
     fetchMock.mockResolvedValue({
