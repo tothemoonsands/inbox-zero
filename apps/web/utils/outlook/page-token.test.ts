@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  GraphPagination,
   isAllowedMicrosoftGraphPageToken,
   resolveMicrosoftGraphNextLink,
 } from "@/utils/outlook/page-token";
@@ -98,5 +99,54 @@ describe("resolveMicrosoftGraphNextLink", () => {
     expect(() =>
       resolveMicrosoftGraphNextLink("http://169.254.169.254/latest/meta-data"),
     ).toThrow("Invalid Outlook page token");
+  });
+});
+
+describe("GraphPagination", () => {
+  it("follows changing tokens at the same offset and rejects a replay", () => {
+    const pages = new GraphPagination(
+      "/v1.0/me/messages?$skip=20&$skiptoken=a",
+    );
+    const next = "/v1.0/me/messages?$skip=20&$skiptoken=b";
+    expect(pages.next(next)).toBe(next);
+    expect(
+      pages.next("/v1.0/me/messages?$skip=10&$skiptoken=d"),
+    ).toBeUndefined();
+    expect(pages.next("/v1.0/me/messages?$skip=10")).toBeUndefined();
+    expect(
+      pages.requireNext("/v1.0/me/messages?$skip=20&$skiptoken=c"),
+    ).toContain("$skiptoken=c");
+    expect(
+      pages.next("/v1.0/me/messages?$skip=40&$skiptoken=a"),
+    ).toBeUndefined();
+  });
+
+  it("keeps the offset watermark across opaque pages", () => {
+    const pages = new GraphPagination("/v1.0/me/messages?$skip=40");
+    expect(pages.next("opaque")).toBe("opaque");
+    expect(pages.next("/v1.0/me/messages?$skip=20")).toBeUndefined();
+    expect(pages.next("/v1.0/me/messages?$skip=60")).toBeDefined();
+  });
+
+  it("stops partial results but fails a complete read on an invalid link", () => {
+    const pages = new GraphPagination();
+    const invalid = "https://invalid.example.com/v1.0/me/messages?$skip=20";
+    expect(pages.next(invalid)).toBeUndefined();
+    expect(() => pages.requireNext(invalid)).toThrow();
+  });
+
+  it("preserves opaque cursors and stops on a cycle", () => {
+    const pages = new GraphPagination("first");
+    expect(pages.next("second")).toBe("second");
+    expect(pages.next("first")).toBeUndefined();
+  });
+
+  it("recognizes equivalent Graph links and preserves changing skip tokens", () => {
+    const pages = new GraphPagination(
+      "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=abc",
+    );
+    const next = "/v1.0/me/messages?$skiptoken=def";
+    expect(pages.next(next)).toBe(next);
+    expect(pages.next("/v1.0/me/messages?%24skiptoken=abc")).toBeUndefined();
   });
 });

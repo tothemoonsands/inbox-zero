@@ -1,3 +1,4 @@
+import { MailThreadNotFoundError } from "@/utils/email/not-found-errors";
 import type { Message } from "@microsoft/microsoft-graph-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as outlookMessageModule from "@/utils/outlook/message";
@@ -936,7 +937,7 @@ describe("OutlookProvider.removeThreadLabels", () => {
     const get = vi.fn().mockResolvedValue({ value: messages });
     const api = vi.fn((path: string) => {
       if (path === "/me/messages") {
-        return { filter: () => ({ select: () => ({ get }) }) };
+        return { filter: () => ({ select: () => ({ top: () => ({ get }) }) }) };
       }
       const message = messages.find((m) => path.endsWith(`/${m.id}`));
       const request = {
@@ -2377,5 +2378,43 @@ describe("OutlookProvider.updateLabel", () => {
 
     expect(patch).toHaveBeenCalledWith({ color: "preset5" });
     expect(invalidateCategoryMapCache).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OutlookProvider.moveThreadToFolder", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("fails when none of the thread's messages exist any more", async () => {
+    vi.spyOn(outlookLabelModule, "archiveThread").mockResolvedValue({
+      status: 404,
+      message: "Thread not found",
+    });
+    const provider = new OutlookProvider(
+      {} as ConstructorParameters<typeof OutlookProvider>[0],
+      createTestLogger(),
+    );
+
+    await expect(
+      provider.moveThreadToFolder("thread-1", "user@example.com", "folder-1"),
+    ).rejects.toBeInstanceOf(MailThreadNotFoundError);
+  });
+});
+
+describe("OutlookProvider.archiveThread", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("throws MailThreadNotFoundError when archiveThread returns 404", async () => {
+    vi.spyOn(outlookLabelModule, "archiveThread").mockResolvedValue({
+      status: 404,
+      message: "Thread not found",
+    });
+    const provider = new OutlookProvider(
+      {} as ConstructorParameters<typeof OutlookProvider>[0],
+      createTestLogger(),
+    );
+
+    await expect(
+      provider.archiveThread("thread-1", "user@example.com"),
+    ).rejects.toBeInstanceOf(MailThreadNotFoundError);
   });
 });

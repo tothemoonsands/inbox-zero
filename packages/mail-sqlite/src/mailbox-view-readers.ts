@@ -164,22 +164,35 @@ function readCounts(
 function filteredScope(scope: CountScope) {
   const mailbox =
     scope.predicate.kind === "mailbox" ? scope.predicate.mailbox : null;
-  const driven = searchDrivenSource(scope.predicate, scope.search);
+  const searched = searchDrivenSource(scope.predicate, scope.search);
+  const scoped = searched
+    ? null
+    : (roleDrivenSource(scope.predicate, scope.accountIds) ??
+      membershipDrivenSource(scope.predicate, scope.accountIds));
+  const source = searched ?? scoped;
   const compiled =
     mailbox === "archive" || mailbox === "all" || mailbox === "snoozed"
       ? { sql: "1=1", bindings: [] as SqlValue[] }
-      : compilePredicate(driven?.rest ?? scope.predicate, scope.search);
-  const accountPlaceholders = scope.accountIds.map(() => "?").join(",");
+      : compilePredicate(searched?.rest ?? scope.predicate, scope.search);
+  // The role or membership index already limits the accounts. Repeating the
+  // filter on messages leads SQLite to look each conversation up by account
+  // alone, rescanning the account once per conversation.
+  const accounts = scoped
+    ? null
+    : {
+        sql: `e.account_id IN (${scope.accountIds.map(() => "?").join(",")}) AND `,
+        bindings: scope.accountIds,
+      };
   const having = mailboxConversationHaving(mailbox);
   return {
     mailbox,
-    from: driven?.from ?? "effective_messages e",
-    where: `e.account_id IN (${accountPlaceholders}) AND ${compiled.sql}`,
+    from: source?.from ?? "effective_messages e",
+    where: `${accounts?.sql ?? ""}${compiled.sql}`,
     having,
     // In clause order: source, WHERE, HAVING.
     bindings: [
-      ...(driven?.bindings ?? []),
-      ...scope.accountIds,
+      ...(source?.bindings ?? []),
+      ...(accounts?.bindings ?? []),
       ...compiled.bindings,
       ...having.bindings,
     ],
@@ -306,7 +319,72 @@ function conversationIndexFor(
   return null;
 }
 
-function roleIndex(role: MessageMetadata["roles"][number]): ConversationIndex {
+// A filter within one role, such as a split's "inbox and this label", would
+// otherwise scan every message: a 0/1 role column gives the planner no hint
+// that the role holds a small slice of the mailbox. Starting from the role's
+// conversation index reads only that role's conversations, and the whole
+// predicate still filters each message. Like the role's own list, this leaves
+// out an archived message that still carries the inbox role.
+function roleDrivenSource(
+  predicate: MailPredicate,
+  accountIds: string[],
+): { from: string; bindings: SqlValue[] } | null {
+  if (predicate.kind !== "all") return null;
+  const role = predicate.predicates.map(clauseRole).find((value) => value);
+  if (!role) return null;
+  return {
+    from: `(SELECT account_id, conversation_id FROM effective_role_conversations
+            WHERE account_id IN (${accountIds.map(() => "?").join(",")}) AND role = ?) scoped
+          CROSS JOIN effective_messages e
+            ON e.account_id = scoped.account_id AND e.conversation_id = scoped.conversation_id`,
+    bindings: [...accountIds, role],
+  };
+}
+
+// Same idea for a filter within one label or folder, such as a label's view
+// without Trash and Spam: start from that membership's conversations.
+function membershipDrivenSource(
+  predicate: MailPredicate,
+  accountIds: string[],
+): { from: string; bindings: SqlValue[] } | null {
+  if (predicate.kind !== "all") return null;
+  const membership = predicate.predicates.find(
+    (clause) => clause.kind === "membership",
+  );
+  if (membership?.kind !== "membership") return null;
+  const account = membership.accountId ? " AND account_id = ?" : "";
+  return {
+    from: `(SELECT DISTINCT account_id, conversation_id FROM effective_message_memberships
+            WHERE account_id IN (${accountIds.map(() => "?").join(",")})
+              AND kind = ? AND membership_id = ?${account}) scoped
+          CROSS JOIN effective_messages e
+            ON e.account_id = scoped.account_id AND e.conversation_id = scoped.conversation_id`,
+    bindings: [
+      ...accountIds,
+      membership.membership,
+      membership.id,
+      ...(membership.accountId ? [membership.accountId] : []),
+    ],
+  };
+}
+
+function clauseRole(clause: MailPredicate): Role | null {
+  if (clause.kind === "role") return clause.role;
+  if (clause.kind === "mailbox") return MAILBOX_ROLES[clause.mailbox] ?? null;
+  return null;
+}
+
+const MAILBOX_ROLES: Partial<Record<WellKnownMailbox, Role>> = {
+  inbox: "inbox",
+  sent: "sent",
+  drafts: "draft",
+  trash: "trash",
+  spam: "spam",
+};
+
+type Role = MessageMetadata["roles"][number];
+
+function roleIndex(role: Role): ConversationIndex {
   return {
     source:
       "(SELECT account_id, conversation_id, latest_at_ms, unread, starred FROM effective_role_conversations WHERE role = ?)",

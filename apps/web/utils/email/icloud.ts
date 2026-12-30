@@ -1,3 +1,4 @@
+import { providerAuthenticationFailed } from "@/utils/spam/authentication";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import type {
@@ -232,6 +233,13 @@ export class ICloudProvider implements EmailProvider {
       id: row.id,
       threadId: row.threadId,
       historyId: String(item.modseq ?? ""),
+      providerAuthenticationFailed: providerAuthenticationFailed(
+        "icloud",
+        (parsed.headerLines ?? []).map(({ key, line }) => ({
+          name: key,
+          value: line.slice(line.indexOf(":") + 1),
+        })),
+      ),
       date: headers.date,
       internalDate: String(internalDate.getTime()),
       headers,
@@ -1334,6 +1342,13 @@ export class ICloudProvider implements EmailProvider {
         providerAttachmentId: a.attachmentId,
       })),
     };
+  }
+  async findFolderIdByPath(name: string) {
+    return this.run(async (client) =>
+      (await client.list()).some((folder) => folder.path === name)
+        ? encodeICloudFolderId(name)
+        : null,
+    );
   }
   async getOrCreateFolderIdByName(name: string) {
     return this.run(async (client) => {

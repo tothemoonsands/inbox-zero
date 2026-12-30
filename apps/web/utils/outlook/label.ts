@@ -8,8 +8,13 @@ import {
   withMicrosoftGraphRetry,
   withMicrosoftGraphWriteRetry,
 } from "@/utils/outlook/retry";
+import { isOutlookItemNotFoundError } from "@/utils/error";
+import { isNotFoundError } from "@/utils/outlook/errors";
+import { MailFolderNotFoundError } from "@/utils/email/not-found-errors";
 import { sleep } from "@/utils/sleep";
 import {
+  listThreadMessages,
+  OutlookThreadPaginationError,
   processThreadMessagesFallback,
   runThreadMessageMutation,
 } from "@/utils/outlook/thread-helpers";
@@ -19,13 +24,8 @@ import {
   sanitizeOutlookCategoryName,
 } from "@/utils/outlook/label-validation";
 import { findLabelByName } from "@/utils/label/find-label-by-name";
-import { escapeODataString } from "@/utils/outlook/odata-escape";
 import { getFolderIds } from "@/utils/outlook/message";
-import { isDefined } from "@/utils/types";
-import type {
-  OutlookCategory,
-  Message,
-} from "@microsoft/microsoft-graph-types";
+import type { OutlookCategory } from "@microsoft/microsoft-graph-types";
 import {
   OUTLOOK_CATEGORY_COLOR_IDS,
   OUTLOOK_CATEGORY_COLOR_MAP,
@@ -312,18 +312,15 @@ export async function labelThread({
   logger: Logger;
 }) {
   // In Outlook, we need to update each message in the thread
-  // Escape single quotes in threadId for the filter
-  const escapedThreadId = threadId.replace(/'/g, "''");
-  const messages: { value: Message[] } = await client
-    .getClient()
-    .api("/me/messages")
-    .filter(`conversationId eq '${escapedThreadId}'`)
-    .get();
+  const messages = await listThreadMessages({
+    client,
+    threadId,
+    select: "id",
+    logger,
+  });
 
   await runThreadMessageMutation({
-    messageIds: messages.value
-      .map((message) => message.id)
-      .filter((messageId): messageId is string => Boolean(messageId)),
+    messageIds: messages.map((message) => message.id),
     threadId,
     logger,
     messageHandler: (messageId) =>
@@ -332,7 +329,6 @@ export async function labelThread({
   });
 }
 
-// Doesn't use pagination. But this function not really used anyway. Can add in the future of needed.
 export async function removeThreadLabel({
   client,
   threadId,
@@ -349,24 +345,15 @@ export async function removeThreadLabel({
     return;
   }
 
-  // Get all messages in the thread
-  const escapedThreadId = threadId.replace(/'/g, "''");
-  const messages = await client
-    .getClient()
-    .api("/me/messages")
-    .filter(`conversationId eq '${escapedThreadId}'`)
-    .select("id,categories")
-    .get();
-
-  const messagesWithCategory: Array<{ id: string; categories?: string[] }> =
-    messages.value.filter((message: { id: string; categories?: string[] }) =>
-      message.categories?.includes(categoryName),
-    );
+  const messages = await listThreadMessages<{
+    id: string;
+    categories?: string[];
+  }>({ client, threadId, select: "id,categories", logger });
 
   await runThreadMessageMutation({
-    messageIds: messagesWithCategory.map(
-      (message: { id: string }) => message.id,
-    ),
+    messageIds: messages
+      .filter((message) => message.categories?.includes(categoryName))
+      .map((message) => message.id),
     threadId,
     logger,
     messageHandler: (messageId) =>
@@ -410,31 +397,36 @@ export async function archiveThread({
   const wellKnownFolders = Object.keys(WELL_KNOWN_FOLDERS);
   if (!wellKnownFolders.includes(folderId.toLowerCase())) {
     try {
-      await client.getClient().api(`/me/mailFolders/${folderId}`).get();
-    } catch (error) {
-      logger.warn(
-        "Custom destination folder not found, skipping archive operation",
-        {
-          folderId,
-          threadId,
-          error,
-        },
+      await withMicrosoftGraphRetry(
+        () => client.getClient().api(`/me/mailFolders/${folderId}`).get(),
+        logger,
       );
-      return;
+    } catch (error) {
+      if (!isNotFoundError(error)) throw error;
+      logger.warn("Custom destination folder not found", {
+        folderId,
+        threadId,
+        error,
+      });
+      throw new MailFolderNotFoundError(folderId, { cause: error });
     }
   }
 
   // In Outlook, archiving is moving to a folder
   // We need to move each message in the thread individually
-  const escapedThreadId = threadId.replace(/'/g, "''");
-  let messages: { value: Array<{ id: string }> };
+  let messages: { id: string; parentFolderId?: string }[];
   try {
-    messages = await client
-      .getClient()
-      .api("/me/messages")
-      .filter(`conversationId eq '${escapedThreadId}'`) // Escape single quotes in threadId for the filter
-      .get();
+    messages = await listThreadMessages<{
+      id: string;
+      parentFolderId?: string;
+    }>({
+      client,
+      threadId,
+      select: "id,parentFolderId",
+      logger,
+    });
   } catch (error) {
+    if (error instanceof OutlookThreadPaginationError) throw error;
     return archiveThreadWithFallback({
       client,
       threadId,
@@ -446,47 +438,45 @@ export async function archiveThread({
     });
   }
 
-  const archivePromise = runThreadMessageMutation({
-    messageIds: messages.value.map((message) => message.id),
-    threadId,
-    logger,
-    messageHandler: (messageId) =>
-      withMicrosoftGraphWriteRetry(
-        () =>
-          client.getClient().api(`/me/messages/${messageId}/move`).post({
-            destinationId: folderId,
-          }),
-        logger,
-      ),
-    failureMessage: "Failed to move message to folder",
-    continueOnError: true,
-  });
-
-  const publishPromise = publishArchive({
-    ownerEmail,
-    threadId,
-    actionSource,
-    timestamp: Date.now(),
-  });
-
-  const [archiveResult, publishResult] = await Promise.allSettled([
-    archivePromise,
-    publishPromise,
-  ]);
-
-  // Handle publish errors as non-fatal (just log)
-  if (publishResult.status === "rejected") {
-    logger.error("Failed to publish action to move thread to folder", {
-      folderId,
-      threadId,
-      error: publishResult.reason,
-    });
+  if (messages.length === 0) {
+    logger.warn("Thread not found", { threadId, userEmail: ownerEmail });
+    return { status: 404, message: "Thread not found" };
   }
 
-  // Handle archive errors
-  if (archiveResult.status === "rejected") {
-    const error = archiveResult.reason;
-    if (error.message?.includes("Requested entity was not found")) {
+  const hasParentFolderIds = messages.some((message) =>
+    Boolean(message.parentFolderId),
+  );
+  const skippedFolderIds = await resolveSkippedMoveFolderIds({
+    client,
+    folderId,
+    threadId,
+    lookupWellKnownFolders: hasParentFolderIds,
+    logger,
+  });
+  const messagesToMove = messages.filter(
+    (message) =>
+      !message.parentFolderId || !skippedFolderIds.has(message.parentFolderId),
+  );
+
+  try {
+    await runThreadMessageMutation({
+      messageIds: messagesToMove.map((message) => message.id),
+      threadId,
+      logger,
+      messageHandler: (messageId) =>
+        withMicrosoftGraphWriteRetry(
+          () =>
+            client.getClient().api(`/me/messages/${messageId}/move`).post({
+              destinationId: folderId,
+            }),
+          logger,
+        ),
+      failureMessage: "Failed to move message to folder",
+      continueOnError: true,
+      throwIfAllFail: true,
+    });
+  } catch (error) {
+    if (isNotFoundError(error) || isOutlookItemNotFoundError(error)) {
       logger.warn("Thread not found", { threadId, userEmail: ownerEmail });
       return { status: 404, message: "Thread not found" };
     }
@@ -498,13 +488,23 @@ export async function archiveThread({
     throw error;
   }
 
+  try {
+    await publishArchive({
+      ownerEmail,
+      threadId,
+      actionSource,
+      timestamp: Date.now(),
+    });
+  } catch (publishError) {
+    logger.error("Failed to publish action to move thread to folder", {
+      folderId,
+      threadId,
+      error: publishError,
+    });
+  }
+
   return { status: 200 };
 }
-
-// Graph pages at 10 messages by default, which would silently leave the rest of
-// a long thread archived. Pages beyond this are followed via @odata.nextLink.
-const THREAD_MESSAGE_PAGE_SIZE = 100;
-const MAX_THREAD_MESSAGE_PAGES = 20;
 
 const SOURCE_FOLDER_LABELS = {
   archive: "Archive",
@@ -545,47 +545,16 @@ async function moveThreadFromFolderToInbox({
     );
   }
 
-  const messageIds: string[] = [];
-  let nextLink: string | undefined;
-
-  for (let page = 0; page < MAX_THREAD_MESSAGE_PAGES; page++) {
-    const response: {
-      value: { id?: string | null }[];
-      "@odata.nextLink"?: string;
-    } = await withMicrosoftGraphRetry(
-      () =>
-        nextLink
-          ? client.getClient().api(nextLink).get()
-          : client
-              .getClient()
-              .api("/me/messages")
-              .filter(
-                `conversationId eq '${escapeODataString(threadId)}' and parentFolderId eq '${escapeODataString(sourceFolderId)}'`,
-              )
-              .select("id")
-              .top(THREAD_MESSAGE_PAGE_SIZE)
-              .get(),
-      logger,
-    );
-
-    messageIds.push(
-      ...response.value.map((message) => message.id).filter(isDefined),
-    );
-
-    nextLink = response["@odata.nextLink"];
-    if (!nextLink) break;
-  }
-
-  if (nextLink) {
-    logger.warn("Stopped paging thread messages at the page limit", {
-      threadId,
-      sourceFolder,
-      messageCount: messageIds.length,
-    });
-  }
+  const messages = await listThreadMessages({
+    client,
+    threadId,
+    select: "id",
+    folderId: sourceFolderId,
+    logger,
+  });
 
   await runThreadMessageMutation({
-    messageIds,
+    messageIds: messages.map((message) => message.id),
     threadId,
     logger,
     messageHandler: (messageId) =>
@@ -655,17 +624,15 @@ export async function markReadThread({
 }) {
   try {
     // In Outlook, we need to mark each message in the thread as read
-    // Escape single quotes in threadId for the filter
-    const escapedThreadId = threadId.replace(/'/g, "''");
-    const messages = await client
-      .getClient()
-      .api("/me/messages")
-      .filter(`conversationId eq '${escapedThreadId}'`)
-      .get();
+    const messages = await listThreadMessages({
+      client,
+      threadId,
+      select: "id",
+      logger,
+    });
 
-    // Update each message in the thread
     await runThreadMessageMutation({
-      messageIds: messages.value.map((message: { id: string }) => message.id),
+      messageIds: messages.map((message) => message.id),
       threadId,
       logger,
       messageHandler: (messageId) =>
@@ -679,6 +646,7 @@ export async function markReadThread({
       failureMessage: "Failed to mark message as read",
     });
   } catch (error) {
+    if (error instanceof OutlookThreadPaginationError) throw error;
     // If the filter fails, try a different approach
     logger.warn("Filter failed, trying alternative approach", {
       threadId,
@@ -821,10 +789,21 @@ async function archiveThreadWithFallback({
   });
 
   try {
-    await processThreadMessagesFallback({
+    const skippedFolderIds = await resolveSkippedMoveFolderIds({
+      client,
+      folderId,
+      threadId,
+      lookupWellKnownFolders: true,
+      logger,
+    });
+
+    const matchedCount = await processThreadMessagesFallback({
       client,
       threadId,
       logger,
+      shouldProcessMessage: (message) =>
+        !message.parentFolderId ||
+        !skippedFolderIds.has(message.parentFolderId),
       messageHandler: (messageId) =>
         withMicrosoftGraphWriteRetry(
           () =>
@@ -836,7 +815,12 @@ async function archiveThreadWithFallback({
         ),
       noMessagesMessage:
         "No messages found for conversationId, skipping folder move",
+      throwIfAllFail: true,
     });
+
+    if (matchedCount === 0) {
+      throw filterError;
+    }
 
     try {
       await publishArchive({
@@ -856,6 +840,13 @@ async function archiveThreadWithFallback({
 
     return { status: 200 };
   } catch (directError) {
+    if (
+      isNotFoundError(directError) ||
+      isOutlookItemNotFoundError(directError)
+    ) {
+      logger.warn("Thread not found", { threadId, userEmail: ownerEmail });
+      return { status: 404, message: "Thread not found" };
+    }
     logger.error("Failed to move thread to folder", {
       folderId,
       threadId,
@@ -863,4 +854,45 @@ async function archiveThreadWithFallback({
     });
     throw directError;
   }
+}
+
+async function resolveSkippedMoveFolderIds({
+  client,
+  folderId,
+  threadId,
+  lookupWellKnownFolders,
+  logger,
+}: {
+  client: OutlookClient;
+  folderId: string;
+  threadId: string;
+  lookupWellKnownFolders: boolean;
+  logger: Logger;
+}) {
+  let folderIds: Record<string, string> = {};
+  if (lookupWellKnownFolders) {
+    try {
+      folderIds = (await getFolderIds(client, logger)) ?? {};
+    } catch (error) {
+      logger.warn(
+        "Failed to resolve well-known folder IDs before moving thread",
+        {
+          threadId,
+          error,
+        },
+      );
+    }
+  }
+
+  const resolvedDestinationFolderId =
+    folderIds[folderId.toLowerCase()] ?? folderId;
+  return new Set(
+    [
+      folderId,
+      resolvedDestinationFolderId,
+      folderIds.sentitems,
+      folderIds.drafts,
+      folderIds.deleteditems,
+    ].filter((id): id is string => Boolean(id)),
+  );
 }

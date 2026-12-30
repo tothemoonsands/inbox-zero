@@ -1,3 +1,8 @@
+import {
+  encodeODataFilter,
+  escapeODataString,
+} from "@/utils/outlook/odata-escape";
+import { isNotFoundError } from "@/utils/outlook/errors";
 import type { MailFolder } from "@microsoft/microsoft-graph-types";
 import type { OutlookClient } from "./client-types";
 import type { Logger } from "@/utils/logger";
@@ -200,6 +205,40 @@ export function addOutlookSystemFolderTypes(
     systemType: systemTypeById.get(folder.id),
     childFolders: addOutlookSystemFolderTypes(folder.childFolders, folderIds),
   }));
+}
+
+/** Resolves a `FOLDER_SEPARATOR`-joined path, or null when a segment is missing. */
+export async function findOutlookFolderIdByPath(
+  client: OutlookClient,
+  folderPath: string,
+  logger: Logger,
+): Promise<string | null> {
+  let folderId: string | null = null;
+  for (const name of folderPath.split(FOLDER_SEPARATOR)) {
+    const url: string = folderId
+      ? `/me/mailFolders/${encodeURIComponent(folderId)}/childFolders`
+      : "/me/mailFolders";
+    const response: { value: MailFolder[] } | null =
+      await withMicrosoftGraphRetry(
+        () =>
+          client
+            .getClient()
+            .api(url)
+            .filter(
+              encodeODataFilter(`displayName eq '${escapeODataString(name)}'`),
+            )
+            .select("id,displayName")
+            .top(1)
+            .get(),
+        logger,
+      ).catch((error: unknown) => {
+        if (folderId && isNotFoundError(error)) return null;
+        throw error;
+      });
+    folderId = response?.value[0]?.id ?? null;
+    if (!folderId) return null;
+  }
+  return folderId;
 }
 
 export async function getOrCreateOutlookFolderIdByName(

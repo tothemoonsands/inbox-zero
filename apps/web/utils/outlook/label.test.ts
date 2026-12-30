@@ -1,17 +1,24 @@
+import { publishArchive } from "@inboxzero/tinybird";
+import { MailFolderNotFoundError } from "@/utils/email/not-found-errors";
 import type { OutlookCategory } from "@microsoft/microsoft-graph-types";
 import { describe, expect, it, vi } from "vitest";
 import type { OutlookClient } from "@/utils/outlook/client";
 import { createTestLogger } from "@/__tests__/helpers";
 import {
+  archiveThread,
   createLabel,
   getLabel,
   getOrCreateLabels,
+  labelThread,
+  markReadThread,
   unarchiveThread,
   untrashThread,
   updateMessageCategories,
 } from "./label";
 
 const mockGetFolderIds = vi.fn();
+
+vi.mock("@inboxzero/tinybird", () => ({ publishArchive: vi.fn() }));
 
 vi.mock("@/utils/outlook/message", () => ({
   getFolderIds: (...args: Parameters<typeof mockGetFolderIds>) =>
@@ -106,11 +113,365 @@ describe("getOrCreateLabels", () => {
   });
 });
 
+// Graph returns a conversation 10 messages at a time unless asked for more, so
+// these threads span two pages to prove the later messages are not skipped.
+const SECOND_PAGE_LINK =
+  "https://graph.microsoft.com/v1.0/me/messages?$skip=100";
+
+describe("archiveThread", () => {
+  it("archives every message in a thread that spans more than one page", async () => {
+    const { client, post, postedPaths } = createPagingClient([
+      { value: [{ id: "m1" }, { id: "m2" }], next: SECOND_PAGE_LINK },
+      { value: [{ id: "m3" }] },
+    ]);
+
+    await archiveThread({
+      client,
+      threadId: "thread-1",
+      ownerEmail: "user@example.com",
+      actionSource: "user",
+      logger: createTestLogger(),
+    });
+
+    expect(post).toHaveBeenCalledWith({ destinationId: "archive" });
+    expect(postedPaths).toEqual([
+      "/me/messages/m1/move",
+      "/me/messages/m2/move",
+      "/me/messages/m3/move",
+    ]);
+  });
+
+  it("fails without archiving part of the thread when a later page fails", async () => {
+    const { client, post } = createPagingClient([
+      { value: [{ id: "m1" }], next: SECOND_PAGE_LINK },
+      { error: Object.assign(new Error("Access denied"), { statusCode: 403 }) },
+    ]);
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "user",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toThrow("Access denied");
+
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("reports a destination folder that belongs to another mailbox", async () => {
+    const { client, post } = createPagingClient([
+      {
+        error: Object.assign(
+          new Error("Item 'old-id' doesn't belong to the targeted mailbox"),
+          { statusCode: 404, code: "ErrorInvalidMailboxItemId" },
+        ),
+      },
+    ]);
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        folderId: "old-id",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toBeInstanceOf(MailFolderNotFoundError);
+
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { statusCode: 403, code: "ErrorAccessDenied", moved: "fails" },
+    { statusCode: 404, code: "ErrorItemNotFound", moved: "is skipped" },
+  ])("$moved when no message could be moved: $code", async (graphError) => {
+    const { client, post } = createPagingClient([{ value: [{ id: "m1" }] }]);
+    post.mockRejectedValue(Object.assign(new Error("Graph"), graphError));
+
+    vi.mocked(publishArchive).mockClear();
+    const move = archiveThread({
+      client,
+      threadId: "thread-1",
+      ownerEmail: "user@example.com",
+      actionSource: "automation",
+      logger: createTestLogger(),
+    });
+
+    if (graphError.statusCode === 403) {
+      await expect(move).rejects.toThrow("Graph");
+    } else {
+      await expect(move).resolves.toMatchObject({ status: 404 });
+    }
+    expect(publishArchive).not.toHaveBeenCalled();
+  });
+
+  it("propagates a non-404 error when a thread move fails with mixed 404 and 403 errors", async () => {
+    const { client, post } = createPagingClient([
+      { value: [{ id: "m1" }, { id: "m2" }] },
+    ]);
+    post
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Not found"), {
+          statusCode: 404,
+          code: "ErrorItemNotFound",
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Access denied"), {
+          statusCode: 403,
+          code: "ErrorAccessDenied",
+        }),
+      );
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toThrow("Access denied");
+  });
+
+  it("returns 404 when the thread has no messages to move", async () => {
+    const { client, post } = createPagingClient([{ value: [] }]);
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        logger: createTestLogger(),
+      }),
+    ).resolves.toMatchObject({ status: 404 });
+
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("rethrows the filter error when the fallback finds no matching messages", async () => {
+    const { client, post } = createPagingClient([
+      { error: Object.assign(new Error("Filter failed"), { statusCode: 400 }) },
+      { value: [{ id: "other", conversationId: "other-thread" }] },
+    ]);
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toThrow("Filter failed");
+
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not mistake a failed folder check for a missing folder", async () => {
+    const { client, post } = createPagingClient([
+      { error: Object.assign(new Error("Access denied"), { statusCode: 403 }) },
+    ]);
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        folderId: "custom-id",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toThrow("Access denied");
+
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("skips messages already in the destination folder, Sent Items, Drafts, or Deleted Items", async () => {
+    mockGetFolderIds.mockResolvedValue({
+      inbox: "inbox-id",
+      archive: "archive-id",
+      sentitems: "sent-id",
+      drafts: "drafts-id",
+      deleteditems: "deleted-id",
+    });
+    const { client, postedPaths } = createPagingClient([
+      {
+        value: [
+          { id: "m-inbox", parentFolderId: "inbox-id" },
+          { id: "m-already-archived", parentFolderId: "archive-id" },
+          { id: "m-sent", parentFolderId: "sent-id" },
+          { id: "m-draft", parentFolderId: "drafts-id" },
+          { id: "m-deleted", parentFolderId: "deleted-id" },
+        ],
+      },
+    ]);
+
+    const result = await archiveThread({
+      client,
+      threadId: "thread-1",
+      ownerEmail: "user@example.com",
+      actionSource: "automation",
+      folderId: "archive",
+      logger: createTestLogger(),
+    });
+
+    expect(result).toEqual({ status: 200 });
+    expect(postedPaths).toEqual(["/me/messages/m-inbox/move"]);
+  });
+
+  it("succeeds without moving when all thread messages are already in skipped folders", async () => {
+    mockGetFolderIds.mockResolvedValue({
+      archive: "archive-id",
+      sentitems: "sent-id",
+    });
+    const { client, post } = createPagingClient([
+      {
+        value: [
+          { id: "m-already-archived", parentFolderId: "archive-id" },
+          { id: "m-sent", parentFolderId: "sent-id" },
+        ],
+      },
+    ]);
+
+    const result = await archiveThread({
+      client,
+      threadId: "thread-1",
+      ownerEmail: "user@example.com",
+      actionSource: "automation",
+      folderId: "archive",
+      logger: createTestLogger(),
+    });
+
+    expect(result).toEqual({ status: 200 });
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("fails when one message succeeds and another fails with a non-404 error", async () => {
+    const { client, post } = createPagingClient([
+      { value: [{ id: "m1" }, { id: "m2" }] },
+    ]);
+    post
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Service unavailable"), { statusCode: 500 }),
+      );
+
+    await expect(
+      archiveThread({
+        client,
+        threadId: "thread-1",
+        ownerEmail: "user@example.com",
+        actionSource: "automation",
+        logger: createTestLogger(),
+      }),
+    ).rejects.toThrow("Service unavailable");
+  });
+
+  it("skips already-archived, sent, draft, and deleted messages in the fallback path", async () => {
+    mockGetFolderIds.mockResolvedValue({
+      inbox: "inbox-id",
+      archive: "archive-id",
+      sentitems: "sent-id",
+      drafts: "drafts-id",
+      deleteditems: "deleted-id",
+    });
+    const { client, postedPaths } = createPagingClient([
+      { error: Object.assign(new Error("Filter failed"), { statusCode: 400 }) },
+      {
+        value: [
+          {
+            id: "m-inbox",
+            conversationId: "thread-1",
+            parentFolderId: "inbox-id",
+          },
+          {
+            id: "m-archived",
+            conversationId: "thread-1",
+            parentFolderId: "archive-id",
+          },
+          {
+            id: "m-sent",
+            conversationId: "thread-1",
+            parentFolderId: "sent-id",
+          },
+          {
+            id: "m-draft",
+            conversationId: "thread-1",
+            parentFolderId: "drafts-id",
+          },
+          {
+            id: "m-deleted",
+            conversationId: "thread-1",
+            parentFolderId: "deleted-id",
+          },
+        ],
+      },
+    ]);
+
+    const result = await archiveThread({
+      client,
+      threadId: "thread-1",
+      ownerEmail: "user@example.com",
+      actionSource: "automation",
+      folderId: "archive",
+      logger: createTestLogger(),
+    });
+
+    expect(result).toEqual({ status: 200 });
+    expect(postedPaths).toEqual(["/me/messages/m-inbox/move"]);
+  });
+});
+
+describe("markReadThread", () => {
+  it("marks every message read in a thread that spans more than one page", async () => {
+    const { client, patch, patchedPaths } = createPagingClient([
+      { value: [{ id: "m1" }], next: SECOND_PAGE_LINK },
+      { value: [{ id: "m2" }] },
+    ]);
+
+    await markReadThread({
+      client,
+      threadId: "thread-1",
+      read: true,
+      logger: createTestLogger(),
+    });
+
+    expect(patch).toHaveBeenCalledWith({ isRead: true });
+    expect(patchedPaths).toEqual(["/me/messages/m1", "/me/messages/m2"]);
+  });
+});
+
+describe("labelThread", () => {
+  it("labels every message in a thread that spans more than one page", async () => {
+    const { client, patchedPaths } = createPagingClient([
+      { value: [{ id: "m1" }], next: SECOND_PAGE_LINK },
+      { value: [{ id: "m2" }] },
+    ]);
+
+    await labelThread({
+      client,
+      threadId: "thread-1",
+      categories: ["Receipts"],
+      logger: createTestLogger(),
+    });
+
+    expect(patchedPaths).toEqual(["/me/messages/m1", "/me/messages/m2"]);
+  });
+});
+
 describe("unarchiveThread", () => {
   it("moves every archived message back, following paged results", async () => {
     mockGetFolderIds.mockResolvedValue({ archive: "archive-id" });
     const { client, post, filters } = createPagingClient([
-      { value: [{ id: "m1" }, { id: "m2" }], next: "https://graph/next" },
+      {
+        value: [{ id: "m1" }, { id: "m2" }],
+        next: "https://graph.microsoft.com/v1.0/me/messages?$skip=100",
+      },
       { value: [{ id: "m3" }] },
     ]);
 
@@ -146,7 +507,10 @@ describe("untrashThread", () => {
   it("moves every deleted message back, following paged results", async () => {
     mockGetFolderIds.mockResolvedValue({ deleteditems: "deleted-id" });
     const { client, post, filters } = createPagingClient([
-      { value: [{ id: "m1" }, { id: "m2" }], next: "https://graph/next" },
+      {
+        value: [{ id: "m1" }, { id: "m2" }],
+        next: "https://graph.microsoft.com/v1.0/me/messages?$skip=100",
+      },
       { value: [{ id: "m3" }] },
     ]);
 
@@ -272,24 +636,53 @@ function createCategoryClient(
 }
 
 function createPagingClient(
-  pages: { value: { id: string }[]; next?: string }[],
+  pages: (
+    | {
+        value: {
+          id: string;
+          conversationId?: string;
+          parentFolderId?: string;
+        }[];
+        next?: string;
+      }
+    | { error: Error }
+  )[],
 ) {
   const post = vi.fn().mockResolvedValue(undefined);
+  const patch = vi.fn().mockResolvedValue(undefined);
+  const postedPaths: string[] = [];
+  const patchedPaths: string[] = [];
   const filters: string[] = [];
   let pageIndex = 0;
 
   const api = vi.fn().mockImplementation((path: string) => {
-    if (path.includes("/move")) return { post };
+    if (path.includes("/move")) {
+      return {
+        post: (body: unknown) => {
+          postedPaths.push(path);
+          return post(body);
+        },
+      };
+    }
+    if (/^\/me\/messages\/[^/?]+$/.test(path)) {
+      return {
+        patch: (body: unknown) => {
+          patchedPaths.push(path);
+          return patch(body);
+        },
+      };
+    }
 
     const builder = {
       filter: (value: string) => {
-        filters.push(value);
+        filters.push(decodeURIComponent(value));
         return builder;
       },
       select: () => builder,
       top: () => builder,
       get: vi.fn().mockImplementation(() => {
         const page = pages[pageIndex++];
+        if ("error" in page) return Promise.reject(page.error);
         return Promise.resolve({
           value: page.value,
           ...(page.next ? { "@odata.nextLink": page.next } : {}),
@@ -299,7 +692,15 @@ function createPagingClient(
     return builder;
   });
 
-  return { client: createMockOutlookClient(api), api, post, filters };
+  return {
+    client: createMockOutlookClient(api),
+    api,
+    post,
+    patch,
+    postedPaths,
+    patchedPaths,
+    filters,
+  };
 }
 
 function createMockOutlookClient(api: ReturnType<typeof vi.fn>) {

@@ -1,3 +1,4 @@
+import { providerAuthenticationFailed } from "@/utils/spam/authentication";
 import type { ProviderMailboxSearch } from "@/utils/email/types";
 import { CALENDAR_INVITATION_LIMITS } from "@/utils/calendar/invitations/constants";
 import { isSameCalendarInvitation } from "@/utils/calendar/invitations/content";
@@ -17,12 +18,15 @@ import { formatEmailWithName } from "@/utils/email";
 import type { Logger } from "@/utils/logger";
 import { isOutlookThrottlingError } from "@/utils/error";
 import { isMicrosoftEmulationEnabled } from "@/utils/outlook/oauth";
-import { resolveMicrosoftGraphNextLink } from "@/utils/outlook/page-token";
+import {
+  GraphPagination,
+  resolveMicrosoftGraphNextLink,
+} from "@/utils/outlook/page-token";
 
 // Standard fields to select when fetching messages from Microsoft Graph API
 // internetMessageId is the RFC 5322 Message-ID header, needed for cross-provider email threading
 export const MESSAGE_LIST_SELECT_FIELDS =
-  "id,conversationId,conversationIndex,internetMessageId,subject,bodyPreview,from,sender,toRecipients,ccRecipients,receivedDateTime,createdDateTime,isDraft,isRead,flag,categories,parentFolderId,hasAttachments,webLink,inferenceClassification";
+  "id,conversationId,conversationIndex,internetMessageId,subject,bodyPreview,from,sender,replyTo,toRecipients,ccRecipients,receivedDateTime,createdDateTime,isDraft,isRead,flag,categories,parentFolderId,hasAttachments,webLink,inferenceClassification";
 export const MESSAGE_SELECT_FIELDS = `${MESSAGE_LIST_SELECT_FIELDS},bccRecipients,body,internetMessageHeaders`;
 
 // contentId belongs to fileAttachment, so selecting it without this type cast
@@ -584,28 +588,34 @@ export async function queryBatchMessages(
     hasAttachment: options.mailboxSearch?.hasAttachment,
   });
 
+  function readSearchPage(
+    link: string,
+  ): Promise<{ value: Message[]; "@odata.nextLink"?: string }> {
+    return withMicrosoftGraphRetry(
+      () => client.getClient().api(link).get(),
+      logger,
+    );
+  }
+  const matchesClientSideFilters = (message: Message) => {
+    if (
+      expectedParentFolderId &&
+      message.parentFolderId !== expectedParentFolderId
+    )
+      return false;
+    if (
+      normalizedFromEmail &&
+      !matchesOutlookSender(message, normalizedFromEmail)
+    ) {
+      return false;
+    }
+    return matchesOutlookMetadataFilters(message, metadataSearch.filters);
+  };
+
   const nextLink = resolveMicrosoftGraphNextLink(pageToken);
   if (nextLink) {
-    const response: { value: Message[]; "@odata.nextLink"?: string } =
-      await withMicrosoftGraphRetry(
-        () => client.getClient().api(nextLink).get(),
-        logger,
-      );
+    const response = await readSearchPage(nextLink);
 
-    const filteredMessages = response.value.filter((message) => {
-      if (
-        expectedParentFolderId &&
-        message.parentFolderId !== expectedParentFolderId
-      )
-        return false;
-      if (
-        normalizedFromEmail &&
-        !matchesOutlookSender(message, normalizedFromEmail)
-      ) {
-        return false;
-      }
-      return matchesOutlookMetadataFilters(message, metadataSearch.filters);
-    });
+    const filteredMessages = response.value.filter(matchesClientSideFilters);
     const isSearchPage = new URL(
       nextLink,
       "https://graph.microsoft.com",
@@ -616,7 +626,12 @@ export async function queryBatchMessages(
         : filteredMessages,
     );
 
-    return { messages, nextPageToken: response["@odata.nextLink"] };
+    return {
+      messages,
+      nextPageToken: new GraphPagination(nextLink).next(
+        response["@odata.nextLink"],
+      ),
+    };
   }
 
   const rawSearchQuery = options.mailboxSearch
@@ -668,31 +683,51 @@ export async function queryBatchMessages(
         : effectiveSearchQuery!,
     );
 
-    const response: { value: Message[]; "@odata.nextLink"?: string } =
+    const MAX_SEARCH_FILTER_PAGES = 5;
+    const pagination = new GraphPagination();
+    let response: { value: Message[]; "@odata.nextLink"?: string } =
       await withMicrosoftGraphRetry(() => request.get(), logger);
 
-    const filteredMessages = response.value.filter((message) => {
-      if (
-        expectedParentFolderId &&
-        message.parentFolderId !== expectedParentFolderId
-      )
-        return false;
-      if (
-        normalizedFromEmail &&
-        !matchesOutlookSender(message, normalizedFromEmail)
-      ) {
-        return false;
+    let totalFound = response.value.length;
+    const filteredMessages = response.value.filter(matchesClientSideFilters);
+    let pagesFetched = 1;
+    let currentNextLink = pagination.next(response["@odata.nextLink"]);
+    if (response["@odata.nextLink"] && !currentNextLink) {
+      logger.warn("Stopping Outlook pagination on a non-advancing next link");
+    }
+
+    const hasClientSideFilter = Boolean(
+      expectedParentFolderId ||
+        normalizedFromEmail ||
+        metadataSearch.odataFilters.length > 0,
+    );
+
+    while (
+      hasClientSideFilter &&
+      filteredMessages.length === 0 &&
+      currentNextLink &&
+      pagesFetched < MAX_SEARCH_FILTER_PAGES
+    ) {
+      response = await readSearchPage(currentNextLink);
+      pagesFetched += 1;
+      totalFound += response.value.length;
+      filteredMessages.push(...response.value.filter(matchesClientSideFilters));
+      const nextCandidate = response["@odata.nextLink"];
+      currentNextLink = pagination.next(nextCandidate);
+      if (nextCandidate && !currentNextLink) {
+        logger.warn("Stopping Outlook pagination on a non-advancing next link");
       }
-      return matchesOutlookMetadataFilters(message, metadataSearch.filters);
-    });
+    }
+
     const messages = await parseMessages(
       await normalizeOutlookSearchIds(client, filteredMessages, logger),
     );
 
-    nextPageToken = response["@odata.nextLink"];
+    nextPageToken = currentNextLink;
 
     logger.info("Search results", {
-      totalFound: response.value.length,
+      totalFound,
+      pagesFetched,
       filteredByFolder: folderId ? filteredMessages.length : undefined,
       messageCount: messages.length,
       hasNextPageToken: !!nextPageToken,
@@ -1140,6 +1175,10 @@ export function convertMessage(
     textPlain: bodyType === "text" ? bodyContent : undefined,
     textHtml: bodyType === "html" ? bodyContent : undefined,
     bodyContentType: bodyType,
+    providerAuthenticationFailed: providerAuthenticationFailed(
+      "microsoft",
+      message.internetMessageHeaders ?? [],
+    ),
     headers: {
       from:
         formatEmailWithName(
@@ -1147,6 +1186,7 @@ export function convertMessage(
           message.from?.emailAddress?.address,
         ) || "",
       to: formatRecipientsList(message.toRecipients) || "",
+      "reply-to": formatRecipientsList(message.replyTo),
       cc: formatRecipientsList(message.ccRecipients),
       bcc: formatRecipientsList(message.bccRecipients),
       subject: message.subject || "",

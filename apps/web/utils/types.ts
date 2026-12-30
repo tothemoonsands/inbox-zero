@@ -68,6 +68,7 @@ export interface ParsedMessage {
   isMeetingInvitation?: boolean;
   labelIds?: string[];
   parentFolderId?: string;
+  providerAuthenticationFailed?: boolean;
   // For Outlook: store raw recipient data to avoid double conversion
   rawRecipients?: {
     from?: NullableOption<Recipient>;

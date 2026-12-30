@@ -1,3 +1,4 @@
+import { providerAuthenticationFailed } from "@/utils/spam/authentication";
 import { CALENDAR_INVITATION_LIMITS } from "@/utils/calendar/invitations/constants";
 import type { gmail_v1 } from "@googleapis/gmail";
 import {
@@ -58,6 +59,10 @@ export function parseMessage(
 
   return {
     ...parsed,
+    providerAuthenticationFailed: providerAuthenticationFailed(
+      "google",
+      message.payload?.headers ?? [],
+    ),
     isMeetingInvitation: calendarParts.length
       ? calendarParts.length === 1
       : undefined,
