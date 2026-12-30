@@ -274,6 +274,50 @@ describe("iCloud message operations", () => {
     ).getMailboxSyncPage({ limit: 20 });
     expect(result.deletedMessageIds).toContain("old");
   });
+  it("loads an unrelated correction while a copy into the folder is unconfirmed", async () => {
+    db.findMany.mockResolvedValue([
+      {
+        ...row,
+        moveDestination: "Reading",
+        messageIdHeader: "<pending@example.test>",
+      },
+    ]);
+    const provider = new ICloudProvider("owner", connection);
+    client.search.mockResolvedValue([21]);
+    client.fetchOne.mockResolvedValue({
+      uid: 21,
+      headers: Buffer.from("Message-ID: <rescued@example.test>\r\n\r\n"),
+    });
+    const message = await provider.getMessageByRfc822MessageId(
+      "<rescued@example.test>",
+    );
+    expect(message?.headers["message-id"]).toBe("<rescued@example.test>");
+    expect(db.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "<pending@example.test>",
+    null,
+    "malformed",
+  ])("protects an unconfirmed copy with source Message-ID %s", async (messageIdHeader) => {
+    db.findMany.mockResolvedValue([
+      { ...row, moveDestination: "Archive", messageIdHeader },
+    ]);
+    client.search.mockResolvedValue([20]);
+    client.fetchAll.mockResolvedValue([
+      {
+        uid: 20,
+        headers: Buffer.from("Message-ID: <pending@example.test>\r\n\r\n"),
+      },
+    ]);
+    await expect(
+      new ICloudProvider("owner", connection).getMessagesWithPagination({
+        folderId: "imap:QXJjaGl2ZQ",
+      }),
+    ).rejects.toThrow("unconfirmed");
+    expect(db.upsert).not.toHaveBeenCalled();
+  });
+
   it("reuses the reserved identity when a destination scan races a confirmed copy", async () => {
     db.findMany.mockResolvedValue([
       {
@@ -282,6 +326,12 @@ describe("iCloud message operations", () => {
         moveDestination: "Archive",
         moveUid: 20,
         moveUidValidity: "2",
+      },
+      {
+        ...row,
+        id: "other",
+        moveDestination: "Archive",
+        messageIdHeader: null,
       },
     ]);
     client.search.mockResolvedValue([20]);
@@ -343,6 +393,7 @@ describe("iCloud message operations", () => {
 });
 function fakeClient() {
   return {
+    list: async () => [{ path: "Reading", flags: new Set() }],
     mailbox: { uidValidity: BigInt(1) },
     capabilities: new Map([["UIDPLUS", true]]),
     getMailboxLock: vi.fn().mockImplementation(async function (

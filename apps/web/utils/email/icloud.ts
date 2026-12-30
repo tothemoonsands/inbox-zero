@@ -157,14 +157,23 @@ export class ICloudProvider implements EmailProvider {
     const pendingMoves = await prisma.iCloudMessage.findMany({
       where: { emailAccountId: this.emailAccountId, moveDestination: folder },
     });
-    if (pendingMoves.some((move) => !move.moveUid || !move.moveUidValidity))
-      throw new SafeError(
-        "An iCloud move into this folder is unconfirmed. Check the source and destination before continuing.",
-      );
     const moved = pendingMoves.find(
       (move) =>
         move.moveUid === item.uid && move.moveUidValidity === uidValidity,
     );
+    // An unconfirmed COPY can only reserve this item if its Message-ID
+    // matches or either side lacks a usable identifier.
+    if (
+      !moved &&
+      pendingMoves.some(
+        (move) =>
+          (!move.moveUid || !move.moveUidValidity) &&
+          couldBePendingCopy(move.messageIdHeader, messageIdHeader),
+      )
+    )
+      throw new SafeError(
+        "An iCloud move into this folder is unconfirmed. Check the source and destination before continuing.",
+      );
     const row =
       moved ??
       (await prisma.iCloudMessage.upsert({
@@ -1490,4 +1499,19 @@ async function searchICloud(
   if (!Array.isArray(result))
     throw new SafeError("iCloud could not complete the mailbox search.");
   return result;
+}
+
+function couldBePendingCopy(
+  source: string | null,
+  destination: string | undefined,
+) {
+  const messageId = /^<[^<>@\s]+@[^<>@\s]+>$/;
+  if (
+    !source ||
+    !destination ||
+    !messageId.test(source) ||
+    !messageId.test(destination)
+  )
+    return true;
+  return source.toLowerCase() === destination.toLowerCase();
 }
